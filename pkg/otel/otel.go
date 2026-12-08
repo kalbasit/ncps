@@ -93,7 +93,14 @@ func SetupOTelSDK(
 	}
 
 	shutdownFuncs = append(shutdownFuncs, meterProvider.Shutdown)
-	otel.SetMeterProvider(meterProvider)
+
+	// Only install the meter provider when OTel is enabled. Instruments created
+	// in package init() functions come from the global delegate, which binds
+	// them to the first provider ever set; a discard provider set here would
+	// capture them before the Prometheus provider is installed.
+	if enabled {
+		otel.SetMeterProvider(meterProvider)
+	}
 
 	// Set up logger provider.
 	loggerProvider, err := newLoggerProvider(ctx, enabled, colURL, otelResource)
