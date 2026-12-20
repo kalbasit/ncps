@@ -118,6 +118,17 @@ func narInfoLinked(t *testing.T, c *Cache, hash string) bool {
 	return linked
 }
 
+// requireNoUpstreamJob waits until no download of the NAR is in flight, so an
+// eviction is not followed by a request served from that finished download's
+// state instead of a fresh upstream fetch.
+func requireNoUpstreamJob(t *testing.T, c *Cache, narURL nar.URL) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		return !c.hasUpstreamJob(narURL.Hash)
+	}, 10*time.Second, 20*time.Millisecond, "the NAR download must settle before eviction")
+}
+
 // ageNarInfo moves the narinfo's last_accessed_at back by age.
 func ageNarInfo(t *testing.T, c *Cache, rebind func(string) string, hash string, age time.Duration) {
 	t.Helper()
@@ -165,6 +176,8 @@ func testOpaqueNarServedAfterLRUEviction(factory cacheFactory) func(*testing.T) 
 		require.Eventually(t, func() bool {
 			return c.HasNarInStore(ctx, narURL) && narInfoLinked(t, c, f.narInfoHash)
 		}, 10*time.Second, 20*time.Millisecond, "the NAR must be stored and linked before eviction")
+
+		requireNoUpstreamJob(t, c, narURL)
 
 		// Evict everything, as an LRU pass on a cache over its max-size does.
 		c.SetMaxSize(0)
@@ -231,6 +244,8 @@ func testOpaqueNarInfoServedAfterLRUEviction(factory cacheFactory) func(*testing
 		require.Eventually(t, func() bool {
 			return c.HasNarInStore(ctx, narURL) && narInfoLinked(t, c, f.narInfoHash)
 		}, 10*time.Second, 20*time.Millisecond)
+
+		requireNoUpstreamJob(t, c, narURL)
 
 		c.SetMaxSize(0)
 		c.runLRU(ctx)()
@@ -395,6 +410,7 @@ func testOpaqueNarServedAfterLRUEvictionEagerCDC(factory cacheFactory) func(*tes
 		}, 10*time.Second, 20*time.Millisecond, "the NAR must be chunked and linked before eviction")
 
 		f.requireNarServed(t, c, narURL, "the NAR must be served before eviction")
+		requireNoUpstreamJob(t, c, narURL)
 
 		c.SetMaxSize(0)
 		c.runLRU(ctx)()
