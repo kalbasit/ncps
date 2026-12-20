@@ -30,6 +30,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 
 	"github.com/kalbasit/ncps/ent"
+	"github.com/kalbasit/ncps/pkg/cache"
 	"github.com/kalbasit/ncps/pkg/config"
 	"github.com/kalbasit/ncps/pkg/database"
 	"github.com/kalbasit/ncps/pkg/nar"
@@ -693,11 +694,15 @@ func collectFsckSuspects(
 			Msg("phase 1: scan complete")
 	}
 
-	// a. Narinfos without nar_files
+	// a. Narinfos without nar_files. The rows LRU keeps for evicted
+	// opaque-upstream entries have no nar_file by design and are not issues.
 	startCheck("1a")
 
 	narinfosWithoutNarFiles, err := dbClient.Ent().NarInfo.Query().
-		Where(entnarinfo.Not(entnarinfo.HasNarInfoNarFiles())).
+		Where(
+			entnarinfo.Not(entnarinfo.HasNarInfoNarFiles()),
+			entnarinfo.Not(cache.OpaqueNarInfoTombstone()),
+		).
 		All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("GetNarInfosWithoutNarFiles: %w", err)

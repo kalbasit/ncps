@@ -80,6 +80,7 @@ func runFsckSuite(t *testing.T, setup fsckSetupFn) {
 
 	t.Run("Clean", testFsckClean(setup))
 	t.Run("NarInfosWithoutNarFiles", testFsckNarInfosWithoutNarFiles(setup))
+	t.Run("OpaqueNarInfoTombstoneNotFlagged", testFsckOpaqueNarInfoTombstoneNotFlagged(setup))
 	t.Run("RepairsUnlinkedNarinfoWithBackingNarFile", testFsckRepairsUnlinkedNarinfoWithBackingNarFile(setup))
 	t.Run("DeletesUnlinkedNarinfoWithNoBackingNarFile", testFsckDeletesUnlinkedNarinfoWithNoBackingNarFile(setup))
 	t.Run("OrphanedNarFilesInDB", testFsckOrphanedNarFilesInDB(setup))
@@ -151,6 +152,43 @@ func testFsckNarInfosWithoutNarFiles(setup fsckSetupFn) func(*testing.T) {
 
 		err = app.Run(ctx, args)
 		assert.ErrorIs(t, err, ncps.ErrFsckIssuesFound)
+	}
+}
+
+// testFsckOpaqueNarInfoTombstoneNotFlagged verifies that the narinfo row LRU
+// keeps for an evicted opaque-upstream entry (upstream_url set, no nar_file) is
+// not reported as a narinfo without nar_files: it is intentional, and deleting
+// it would break clients that still hold the rewritten narinfo (issue #1565).
+func testFsckOpaqueNarInfoTombstoneNotFlagged(setup fsckSetupFn) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Parallel()
+
+		ctx := zerolog.New(os.Stderr).WithContext(context.Background())
+
+		dbClient, _, dir, dbURL, cleanup := setup(t)
+		t.Cleanup(cleanup)
+
+		ni := parseFsckNarInfoText(t, testdata.Nar1.NarInfoText)
+
+		row, err := createNarInfoFromParsed(ctx, dbClient, testdata.Nar1.NarInfoHash, ni)
+		require.NoError(t, err)
+
+		_, err = dbClient.Ent().NarInfo.UpdateOne(row).
+			SetUpstreamURL("nar/" + testdata.Nar1.NarInfoHash + ".nar").
+			Save(ctx)
+		require.NoError(t, err)
+
+		app, err := ncps.New()
+		require.NoError(t, err)
+
+		args := []string{
+			"ncps", "fsck",
+			"--cache-database-url", dbURL,
+			"--cache-storage-local", dir,
+			"--dry-run",
+		}
+
+		require.NoError(t, app.Run(ctx, args))
 	}
 }
 

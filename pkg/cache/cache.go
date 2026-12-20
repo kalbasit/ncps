@@ -110,6 +110,13 @@ const (
 	// cdcMaxBatchSize is a safety cap to avoid unbounded memory accumulation if chunks
 	// arrive faster than the timer fires.
 	cdcMaxBatchSize = 100
+
+	// opaqueNarInfoTombstoneRetention is how long LRU keeps the narinfo row of an
+	// evicted opaque-upstream entry (see OpaqueNarInfoTombstone), measured from the
+	// row's last_accessed_at. A client that fetched the narinfo then may keep
+	// requesting its rewritten NAR URL until its own narinfo cache expires; this
+	// matches Nix's default narinfo-cache-positive-ttl (30 days).
+	opaqueNarInfoTombstoneRetention = 30 * 24 * time.Hour
 )
 
 // narInfoJobKey returns the key used for tracking narinfo download jobs.
@@ -1869,6 +1876,19 @@ func (c *Cache) lookupOriginalNarURL(ctx context.Context, normalizedNarURL nar.U
 			),
 		)).
 		First(ctx)
+	if database.IsNotFoundError(err) {
+		// No nar_file links this NAR. An opaque-upstream entry evicted by LRU keeps
+		// its narinfo row (without nar_file) so a client still holding the rewritten
+		// narinfo can have the NAR re-fetched: find it by ncps's own URL.
+		ni, err = c.dbClient.Ent().NarInfo.Query().
+			Where(
+				entnarinfo.URL(normalizedNarURL.String()),
+				entnarinfo.UpstreamURLNotNil(),
+				entnarinfo.UpstreamURLNEQ(""),
+			).
+			First(ctx)
+	}
+
 	if err != nil {
 		// Not found is an expected case. We should log any other database errors.
 		if !database.IsNotFoundError(err) {
@@ -2017,8 +2037,46 @@ func (c *Cache) ensureNarFileRecord(ctx context.Context, narURL nar.URL, written
 			Str("compression", narURL.Compression.String()).
 			Msg("ensureNarFileRecord: CreateNarFile succeeded")
 
-		return nil
+		return relinkOpaqueNarInfoTombstones(ctx, tx, narURL, id)
 	})
+}
+
+// relinkOpaqueNarInfoTombstones links the narinfo rows LRU kept for evicted
+// opaque-upstream entries (see OpaqueNarInfoTombstone) back to the nar_file
+// re-fetched for them, and marks them accessed. Without it the re-fetched NAR
+// would stay an orphan, which the next LRU pass deletes regardless of its age.
+func relinkOpaqueNarInfoTombstones(ctx context.Context, tx *ent.Tx, narURL nar.URL, narFileID int) error {
+	ids, err := tx.NarInfo.Query().
+		Where(entnarinfo.URL(narURL.String()), OpaqueNarInfoTombstone()).
+		IDs(ctx)
+	if err != nil {
+		return fmt.Errorf("error querying opaque narinfo tombstones for %q: %w", narURL.String(), err)
+	}
+
+	if len(ids) == 0 {
+		return nil
+	}
+
+	bulk := make([]*ent.NarInfoNarFileCreate, len(ids))
+	for i, id := range ids {
+		bulk[i] = tx.NarInfoNarFile.Create().SetNarinfoID(id).SetNarFileID(narFileID)
+	}
+
+	if err := tx.NarInfoNarFile.CreateBulk(bulk...).
+		OnConflictColumns(entnarinfonarfile.FieldNarinfoID, entnarinfonarfile.FieldNarFileID).
+		Ignore().
+		Exec(ctx); err != nil {
+		return fmt.Errorf("error relinking opaque narinfo tombstones to nar_file %d: %w", narFileID, err)
+	}
+
+	if err := tx.NarInfo.Update().
+		Where(entnarinfo.IDIn(ids...)).
+		SetLastAccessedAt(time.Now()).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("error touching relinked opaque narinfos: %w", err)
+	}
+
+	return nil
 }
 
 // PutNar records the NAR (given as an io.Reader) into the store.
@@ -7701,7 +7759,9 @@ func (c *Cache) deleteLRURecordsFromDB(
 	// out of candidates) — never over-evicting beyond the budget.
 	const maxFetchRows = 10000 // hard cap so we never load the whole table
 
+	// Tombstones of evicted opaque-upstream entries have nothing left to reclaim.
 	candidates, err := tx.NarInfo.Query().
+		Where(entnarinfo.Not(OpaqueNarInfoTombstone())).
 		Order(
 			ent.Asc(entnarinfo.FieldLastAccessedAt),
 			ent.Asc(entnarinfo.FieldID),
@@ -7786,6 +7846,8 @@ func (c *Cache) deleteLRURecordsFromDB(
 
 	var totalSize uint64
 
+	tombstoneCutoff := time.Now().Add(-opaqueNarInfoTombstoneRetention)
+
 	// Delete the NarInfos from the database.
 	// This breaks the link between the Metadata and the Storage.
 	// Skip any narinfos that are in the pinned closure.
@@ -7802,7 +7864,21 @@ func (c *Cache) deleteLRURecordsFromDB(
 		narInfoHashesToRemove = append(narInfoHashesToRemove, info.Hash)
 		totalSize += fileSize
 
-		if err := tx.NarInfo.DeleteOneID(info.ID).Exec(ctx); err != nil {
+		if keepOpaqueNarInfoTombstone(info, tombstoneCutoff) {
+			// Its NAR lives upstream under an opaque path that only this row
+			// records, and clients may still hold the rewritten narinfo: drop the
+			// links (so the nar_file is reclaimed below) but keep the row.
+			if _, err := tx.NarInfoNarFile.Delete().
+				Where(entnarinfonarfile.NarinfoIDEQ(info.ID)).
+				Exec(ctx); err != nil {
+				log.Error().
+					Err(err).
+					Str("hash", info.Hash).
+					Msg("error unlinking opaque narinfo record")
+
+				return nil, nil, nil, err
+			}
+		} else if err := tx.NarInfo.DeleteOneID(info.ID).Exec(ctx); err != nil {
 			log.Error().
 				Err(err).
 				Str("hash", info.Hash).
@@ -7920,6 +7996,40 @@ func (c *Cache) deleteLRURecordsFromDB(
 	return narInfoHashesToRemove, narURLsToRemove, chunkHashesToRemove, nil
 }
 
+// keepOpaqueNarInfoTombstone reports whether LRU should keep the row of an
+// evicted narinfo as an opaque-upstream tombstone rather than delete it: its
+// NAR has an opaque upstream path and it was accessed recently enough that a
+// client may still hold the rewritten narinfo.
+func keepOpaqueNarInfoTombstone(info *ent.NarInfo, cutoff time.Time) bool {
+	return info.UpstreamURL != nil && *info.UpstreamURL != "" &&
+		info.LastAccessedAt != nil && info.LastAccessedAt.After(cutoff)
+}
+
+// expireOpaqueNarInfoTombstones deletes the opaque-upstream tombstones not
+// accessed within opaqueNarInfoTombstoneRetention, so they cannot accumulate.
+func expireOpaqueNarInfoTombstones(ctx context.Context, tx *ent.Tx, log zerolog.Logger) error {
+	n, err := tx.NarInfo.Delete().
+		Where(
+			OpaqueNarInfoTombstone(),
+			entnarinfo.Or(
+				entnarinfo.LastAccessedAtIsNil(),
+				entnarinfo.LastAccessedAtLT(time.Now().Add(-opaqueNarInfoTombstoneRetention)),
+			),
+		).
+		Exec(ctx)
+	if err != nil {
+		log.Error().Err(err).Msg("error deleting expired opaque narinfo tombstones")
+
+		return err
+	}
+
+	if n > 0 {
+		log.Info().Int("count", n).Msg("deleted expired opaque narinfo tombstones")
+	}
+
+	return nil
+}
+
 // parallelDeleteFromStores deletes narinfos and nars from stores in parallel.
 func (c *Cache) parallelDeleteFromStores(
 	ctx context.Context,
@@ -8029,6 +8139,10 @@ func (c *Cache) runLRU(ctx context.Context) func() {
 
 			err = c.withEntTransaction(ctx, "runLRU", func(tx *ent.Tx) error {
 				var txErr error
+
+				if txErr = expireOpaqueNarInfoTombstones(ctx, tx, log); txErr != nil {
+					return txErr
+				}
 
 				cleanupSize, txErr = c.calculateCleanupSize(ctx, tx, log)
 				if txErr != nil || cleanupSize == 0 {

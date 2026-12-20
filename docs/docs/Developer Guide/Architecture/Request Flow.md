@@ -72,6 +72,13 @@ For both opaque shapes ncps re-serves the NAR to clients under its own hash-name
 (with query) so the NAR can be re-fetched from the origin after local eviction.
 The upstream query is never carried onto ncps's own hash-named serve/storage key.
 
+Clients cache the rewritten narinfo (Nix keeps a positive narinfo for 30 days by
+default) and may request `nar/<NarHash>...` directly, without the narinfo. So when
+LRU evicts an opaque entry it reclaims the NAR and its `nar_files` row but keeps
+the small `narinfos` row (no linked `nar_files`) as the record of the opaque path;
+such a row is not an LRU candidate and is relinked when its NAR is fetched again.
+It expires 30 days after its last access, and `fsck` does not report it.
+
 ## High Availability Flow
 
 With Redis distributed locking:
