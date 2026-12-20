@@ -186,11 +186,63 @@ func runGoose(ctx context.Context, opts Options) error {
 		return fmt.Errorf("goose.NewProvider: %w", err)
 	}
 
+	if opts.Dialect == database.TypeSQLite {
+		return runGooseSQLite(ctx, opts.DB, provider)
+	}
+
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("goose.Up: %w", err)
 	}
 
 	return nil
+}
+
+// runGooseSQLite applies the pending SQLite migrations one at a time with
+// foreign-key enforcement turned off on the connection.
+//
+// SQLite cannot alter most column or constraint definitions in place, so
+// Atlas emits a table rebuild (create new_<table>, copy, DROP, rename)
+// wrapped in `PRAGMA foreign_keys = off`. goose runs a migration inside a
+// transaction unless the file says `-- +goose NO TRANSACTION`, and SQLite
+// ignores `PRAGMA foreign_keys` inside a transaction. With enforcement on
+// (openSQLite turns it on), the DROP TABLE then fires every
+// ON DELETE CASCADE and empties the child tables (GitHub issue #1562).
+//
+// Turning enforcement off before each migration starts, outside its
+// transaction, makes every rebuild cascade-safe without editing the
+// historical migration files, and keeps transactional migrations atomic:
+// a failure rolls back the partial rebuild together with the version
+// record, so `ncps migrate up` can simply be re-run. Enforcement is set
+// before every step because NO TRANSACTION migrations (the baseline)
+// turn it back on themselves, and it is restored when the run ends.
+//
+// PRAGMA foreign_keys is per connection, so the pool is pinned to a single
+// connection; openSQLite already does this for every SQLite database.
+func runGooseSQLite(ctx context.Context, db *sql.DB, provider *goose.Provider) (err error) {
+	db.SetMaxOpenConns(1)
+
+	defer func() {
+		// Restore enforcement even when a migration failed or ctx was
+		// cancelled, so the connection is never handed back with it off.
+		_, fkErr := db.ExecContext(context.WithoutCancel(ctx), "PRAGMA foreign_keys = ON")
+		if fkErr != nil && err == nil {
+			err = fmt.Errorf("re-enable foreign keys: %w", fkErr)
+		}
+	}()
+
+	for {
+		if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+			return fmt.Errorf("disable foreign keys: %w", err)
+		}
+
+		if _, err := provider.UpByOne(ctx); err != nil {
+			if errors.Is(err, goose.ErrNoNextVersion) {
+				return nil
+			}
+
+			return fmt.Errorf("goose.UpByOne: %w", err)
+		}
+	}
 }
 
 // goosePending returns (applied, pending-versions, error) by listing
