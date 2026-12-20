@@ -55,10 +55,12 @@ backfills and the four-step NOT NULL recipe.
    `migrations/<dialect>/` and verify:
 
    - The header carries `-- +goose Up` and `-- +goose Down` markers.
-   - SQLite files that use `PRAGMA foreign_keys = OFF` to drive a
-     temp-table-copy-rename rewrite ALSO carry
-     `-- +goose NO TRANSACTION` at the top (goose otherwise wraps the
-     migration in a transaction, which is incompatible with the PRAGMA).
+   - SQLite files that rebuild a table (`PRAGMA foreign_keys = OFF`,
+     create/copy/drop/rename) do NOT need `-- +goose NO TRANSACTION`:
+     `migrate.Up` turns foreign-key enforcement off on the connection
+     before each SQLite migration, outside the goose transaction (SQLite
+     ignores the PRAGMA inside one). Leave them transactional so a failed
+     rebuild rolls back and can be retried (GitHub issue #1562).
    - The down migration is a clean inverse of the up — Ent's
      auto-generated down handles most cases, but verify nontrivial
      migrations by hand.
