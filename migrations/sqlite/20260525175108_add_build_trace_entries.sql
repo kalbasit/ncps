@@ -1,4 +1,10 @@
 -- +goose Up
+-- +goose NO TRANSACTION
+-- Required so the `PRAGMA foreign_keys = off` below takes effect.
+-- SQLite ignores the PRAGMA inside a transaction, so without this the
+-- DROP TABLE of the rebuilt tables fires ON DELETE CASCADE and deletes
+-- every narinfo signature, reference, NAR link and chunk mapping
+-- (GitHub issue #1562).
 -- disable the enforcement of foreign-keys constraints
 PRAGMA foreign_keys = off;
 -- create "new_narinfos" table

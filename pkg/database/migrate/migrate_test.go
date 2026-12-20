@@ -820,3 +820,76 @@ func intToStr(v int64) string {
 type emptyFS struct{}
 
 func (emptyFS) Open(_ string) (fs.File, error) { return nil, fs.ErrNotExist }
+
+// TestMigrateUpSQLitePreservesChildRows is the regression test for
+// GitHub issue #1562. Several SQLite migrations rebuild `narinfos` and
+// `nar_files` (create new table, copy, DROP, rename). If such a
+// migration runs inside a transaction, SQLite ignores the migration's
+// `PRAGMA foreign_keys = OFF`, so the DROP TABLE fires every
+// ON DELETE CASCADE and silently deletes the signatures, references and
+// NAR links of every existing narinfo.
+//
+// The database is opened through database.Open, exactly like
+// `ncps migrate up`, so foreign keys are ON and the pool holds a single
+// connection.
+func TestMigrateUpSQLitePreservesChildRows(t *testing.T) {
+	t.Parallel()
+
+	dbFile := filepath.Join(t.TempDir(), "db.sqlite")
+
+	client, err := database.Open("sqlite:"+dbFile, nil)
+	require.NoError(t, err)
+
+	db := client.DB()
+
+	t.Cleanup(func() { db.Close() })
+
+	dx := dialectFixture{name: "SQLite", dialect: database.TypeSQLite, gooseDia: "sqlite"}
+
+	// A pre-0.10 (dbmate-era) instance with one narinfo, its signatures,
+	// references, NAR file link and chunk mapping.
+	seedDbmateFullState(t, db, dx)
+
+	for _, q := range []string{
+		`INSERT INTO narinfos (id, hash) VALUES (1, 'narinfo-hash')`,
+		`INSERT INTO narinfo_signatures (narinfo_id, signature) VALUES (1, 'cache.nixos.org-1:sig')`,
+		`INSERT INTO narinfo_signatures (narinfo_id, signature) VALUES (1, 'ncps:sig')`,
+		`INSERT INTO narinfo_references (narinfo_id, reference) VALUES (1, 'ref-a')`,
+		`INSERT INTO narinfo_references (narinfo_id, reference) VALUES (1, 'ref-b')`,
+		`INSERT INTO nar_files (id, hash, compression, file_size) VALUES (1, 'nar-hash', 'zstd', 42)`,
+		`INSERT INTO narinfo_nar_files (narinfo_id, nar_file_id) VALUES (1, 1)`,
+		`INSERT INTO chunks (id, hash, size) VALUES (1, 'chunk-hash', 42)`,
+		`INSERT INTO nar_file_chunks (nar_file_id, chunk_id, chunk_index) VALUES (1, 1, 0)`,
+	} {
+		mustExec(t, db, q)
+	}
+
+	sub := mustSubFS(t, "sqlite")
+	require.NoError(t, migrate.Up(t.Context(), migrate.Options{
+		DB: db, Dialect: database.TypeSQLite, MigrationsFS: sub,
+	}))
+
+	assertVersionsAllApplied(t, db, database.TypeSQLite, sub)
+
+	for table, want := range map[string]int{
+		"narinfos":           1,
+		"narinfo_signatures": 2,
+		"narinfo_references": 2,
+		"nar_files":          1,
+		"narinfo_nar_files":  1,
+		"chunks":             1,
+		"nar_file_chunks":    1,
+	} {
+		var got int
+
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			"SELECT COUNT(*) FROM "+table).Scan(&got))
+		assert.Equalf(t, want, got, "rows in %s after migrate up", table)
+	}
+
+	// Foreign keys must be enforced again once the migrations are done.
+	var fk int
+
+	require.NoError(t, db.QueryRowContext(t.Context(), "PRAGMA foreign_keys").Scan(&fk))
+	assert.Equal(t, 1, fk, "PRAGMA foreign_keys must be ON after migrate up")
+}
