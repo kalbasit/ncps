@@ -386,7 +386,7 @@
           src = ../../.;
           outputs = [ "out" ];
           proxyVendor = true;
-          vendorHash = "sha256-uX9tYnqq4CKBRGUOvyNEDxjIqJ4tFKTZp/m2r6A2cgI=";
+          vendorHash = "sha256-lU8+gyk9gdiLdagUlRC3NTuVwmhNv7pZa8apjosnosw=";
           nativeBuildInputs = oa.nativeBuildInputs ++ [ pkgs.git ];
           buildPhase = ''
             HOME=$TMPDIR

@@ -248,6 +248,7 @@ func testAddUpstreamCaches(factory cacheFactory) func(*testing.T) {
 				randomOrder = append(randomOrder, idx)
 			}
 
+			//nolint:gosec // G404: shuffling test upstream order, no crypto-grade randomness needed
 			rand.Shuffle(len(randomOrder), func(i, j int) {
 				randomOrder[i], randomOrder[j] = randomOrder[j], randomOrder[i]
 			})
@@ -295,6 +296,7 @@ func testAddUpstreamCaches(factory cacheFactory) func(*testing.T) {
 				randomOrder = append(randomOrder, idx)
 			}
 
+			//nolint:gosec // G404: shuffling test upstream order, no crypto-grade randomness needed
 			rand.Shuffle(len(randomOrder), func(i, j int) {
 				randomOrder[i], randomOrder[j] = randomOrder[j], randomOrder[i]
 			})
