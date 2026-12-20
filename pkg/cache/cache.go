@@ -110,6 +110,14 @@ const (
 	// cdcMaxBatchSize is a safety cap to avoid unbounded memory accumulation if chunks
 	// arrive faster than the timer fires.
 	cdcMaxBatchSize = 100
+
+	// opaqueNarInfoTombstoneRetention is how long LRU keeps the narinfo row of an
+	// evicted opaque-upstream entry (see OpaqueNarInfoTombstone), measured from the
+	// row's last_accessed_at plus recordAgeIgnoreTouch (see
+	// opaqueNarInfoTombstoneCutoff). A client that fetched the narinfo then may keep
+	// requesting its rewritten NAR URL until its own narinfo cache expires; this
+	// matches Nix's default narinfo-cache-positive-ttl (30 days).
+	opaqueNarInfoTombstoneRetention = 30 * 24 * time.Hour
 )
 
 // narInfoJobKey returns the key used for tracking narinfo download jobs.
@@ -1869,6 +1877,19 @@ func (c *Cache) lookupOriginalNarURL(ctx context.Context, normalizedNarURL nar.U
 			),
 		)).
 		First(ctx)
+	if database.IsNotFoundError(err) {
+		// No nar_file links this NAR. An opaque-upstream entry evicted by LRU keeps
+		// its narinfo row (without nar_file) so a client still holding the rewritten
+		// narinfo can have the NAR re-fetched: find it by ncps's own URL.
+		ni, err = c.dbClient.Ent().NarInfo.Query().
+			Where(
+				entnarinfo.URL(normalizedNarURL.String()),
+				entnarinfo.UpstreamURLNotNil(),
+				entnarinfo.UpstreamURLNEQ(""),
+			).
+			First(ctx)
+	}
+
 	if err != nil {
 		// Not found is an expected case. We should log any other database errors.
 		if !database.IsNotFoundError(err) {
@@ -2017,8 +2038,55 @@ func (c *Cache) ensureNarFileRecord(ctx context.Context, narURL nar.URL, written
 			Str("compression", narURL.Compression.String()).
 			Msg("ensureNarFileRecord: CreateNarFile succeeded")
 
-		return nil
+		return relinkOpaqueNarInfoTombstones(ctx, tx, id, narURL)
 	})
+}
+
+// relinkOpaqueNarInfoTombstones links the narinfo rows LRU kept for evicted
+// opaque-upstream entries (see OpaqueNarInfoTombstone) whose URL is one of
+// narURLs back to the nar_file re-fetched for them, and marks them accessed so
+// the re-fetched NAR is not first in line for the next eviction. Without it the
+// re-fetched NAR would stay an orphan, which LRU deletes regardless of its age.
+// narURLs lists every URL the tombstone may carry (eager CDC stores the NAR as
+// compression none while the narinfo keeps the upstream compression); their
+// opaque upstream path, if any, is ignored.
+func relinkOpaqueNarInfoTombstones(ctx context.Context, tx *ent.Tx, narFileID int, narURLs ...nar.URL) error {
+	urls := make([]string, 0, len(narURLs))
+	for _, u := range narURLs {
+		urls = append(urls, nar.URL{Hash: u.Hash, Compression: u.Compression, Query: u.Query}.String())
+	}
+
+	ids, err := tx.NarInfo.Query().
+		Where(entnarinfo.URLIn(urls...), OpaqueNarInfoTombstone()).
+		IDs(ctx)
+	if err != nil {
+		return fmt.Errorf("error querying opaque narinfo tombstones for %q: %w", urls, err)
+	}
+
+	if len(ids) == 0 {
+		return nil
+	}
+
+	bulk := make([]*ent.NarInfoNarFileCreate, len(ids))
+	for i, id := range ids {
+		bulk[i] = tx.NarInfoNarFile.Create().SetNarinfoID(id).SetNarFileID(narFileID)
+	}
+
+	if err := tx.NarInfoNarFile.CreateBulk(bulk...).
+		OnConflictColumns(entnarinfonarfile.FieldNarinfoID, entnarinfonarfile.FieldNarFileID).
+		Ignore().
+		Exec(ctx); err != nil {
+		return fmt.Errorf("error relinking opaque narinfo tombstones to nar_file %d: %w", narFileID, err)
+	}
+
+	if err := tx.NarInfo.Update().
+		Where(entnarinfo.IDIn(ids...)).
+		SetLastAccessedAt(time.Now()).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("error touching relinked opaque narinfos: %w", err)
+	}
+
+	return nil
 }
 
 // PutNar records the NAR (given as an io.Reader) into the store.
@@ -2589,7 +2657,7 @@ func (c *Cache) storeNarWithCDCFromReader(
 		Uint64("file_size", fileSize).
 		Msg("storeNarWithCDCFromReader: calling findOrCreateNarFileForCDC")
 
-	narFileID, staleLockChunks, err := c.findOrCreateNarFileForCDC(ctx, narURL, fileSize)
+	narFileID, staleLockChunks, err := c.findOrCreateNarFileForCDC(ctx, narURL, fileSize, originalCompression)
 	if err != nil {
 		if errors.Is(err, storage.ErrAlreadyExists) {
 			// The nar_file record already exists (NAR is fully chunked). Signal the caller
@@ -2827,10 +2895,15 @@ func CDCChunkingLockTTL() time.Duration { return cdcChunkingLockTTL }
 // table during stale lock cleanup (may be orphaned and need immediate cleanup), and an error.
 // Callers should pass the returned staleLockChunks to cleanupStaleLockChunks after this
 // function returns, so orphaned chunk files are reclaimed without waiting for RunLRU.
+//
+// originalCompression is the compression the NAR had upstream (narURL is already
+// normalized to none); it is used to relink opaque narinfo tombstones, whose URL
+// keeps that compression.
 func (c *Cache) findOrCreateNarFileForCDC(
 	ctx context.Context,
 	narURL *nar.URL,
 	fileSize uint64,
+	originalCompression nar.CompressionType,
 ) (narFileID int64, staleLockChunks []*ent.Chunk, err error) {
 	zerolog.Ctx(ctx).Debug().
 		Str("hash", narURL.Hash).
@@ -2870,6 +2943,13 @@ func (c *Cache) findOrCreateNarFileForCDC(
 		nr, err := tx.NarFile.Get(ctx, nrID)
 		if err != nil {
 			return fmt.Errorf("failed to fetch upserted nar_file %d: %w", nrID, err)
+		}
+
+		originalURL := *narURL
+		originalURL.Compression = originalCompression
+
+		if err := relinkOpaqueNarInfoTombstones(ctx, tx, nrID, *narURL, originalURL); err != nil {
+			return err
 		}
 
 		zerolog.Ctx(ctx).Debug().
@@ -7701,7 +7781,9 @@ func (c *Cache) deleteLRURecordsFromDB(
 	// out of candidates) — never over-evicting beyond the budget.
 	const maxFetchRows = 10000 // hard cap so we never load the whole table
 
+	// Tombstones of evicted opaque-upstream entries have nothing left to reclaim.
 	candidates, err := tx.NarInfo.Query().
+		Where(entnarinfo.Not(OpaqueNarInfoTombstone())).
 		Order(
 			ent.Asc(entnarinfo.FieldLastAccessedAt),
 			ent.Asc(entnarinfo.FieldID),
@@ -7786,6 +7868,8 @@ func (c *Cache) deleteLRURecordsFromDB(
 
 	var totalSize uint64
 
+	tombstoneCutoff := c.opaqueNarInfoTombstoneCutoff()
+
 	// Delete the NarInfos from the database.
 	// This breaks the link between the Metadata and the Storage.
 	// Skip any narinfos that are in the pinned closure.
@@ -7802,7 +7886,21 @@ func (c *Cache) deleteLRURecordsFromDB(
 		narInfoHashesToRemove = append(narInfoHashesToRemove, info.Hash)
 		totalSize += fileSize
 
-		if err := tx.NarInfo.DeleteOneID(info.ID).Exec(ctx); err != nil {
+		if keepOpaqueNarInfoTombstone(info, tombstoneCutoff) {
+			// Its NAR lives upstream under an opaque path that only this row
+			// records, and clients may still hold the rewritten narinfo: drop the
+			// links (so the nar_file is reclaimed below) but keep the row.
+			if _, err := tx.NarInfoNarFile.Delete().
+				Where(entnarinfonarfile.NarinfoIDEQ(info.ID)).
+				Exec(ctx); err != nil {
+				log.Error().
+					Err(err).
+					Str("hash", info.Hash).
+					Msg("error unlinking opaque narinfo record")
+
+				return nil, nil, nil, err
+			}
+		} else if err := tx.NarInfo.DeleteOneID(info.ID).Exec(ctx); err != nil {
 			log.Error().
 				Err(err).
 				Str("hash", info.Hash).
@@ -7920,6 +8018,49 @@ func (c *Cache) deleteLRURecordsFromDB(
 	return narInfoHashesToRemove, narURLsToRemove, chunkHashesToRemove, nil
 }
 
+// keepOpaqueNarInfoTombstone reports whether LRU should keep the row of an
+// evicted narinfo as an opaque-upstream tombstone rather than delete it: its
+// NAR has an opaque upstream path and it was accessed recently enough that a
+// client may still hold the rewritten narinfo.
+func keepOpaqueNarInfoTombstone(info *ent.NarInfo, cutoff time.Time) bool {
+	return info.UpstreamURL != nil && *info.UpstreamURL != "" &&
+		info.LastAccessedAt != nil && info.LastAccessedAt.After(cutoff)
+}
+
+// opaqueNarInfoTombstoneCutoff returns the last_accessed_at before which an
+// opaque-upstream tombstone is no longer needed. A read within
+// recordAgeIgnoreTouch of the last touch serves the narinfo without advancing
+// last_accessed_at, so a client may trust its copy up to that much longer than
+// opaqueNarInfoTombstoneRetention after last_accessed_at: add it as a margin.
+func (c *Cache) opaqueNarInfoTombstoneCutoff() time.Time {
+	return time.Now().Add(-opaqueNarInfoTombstoneRetention - c.recordAgeIgnoreTouch)
+}
+
+// expireOpaqueNarInfoTombstones deletes the opaque-upstream tombstones last
+// accessed before cutoff, so they cannot accumulate.
+func expireOpaqueNarInfoTombstones(ctx context.Context, tx *ent.Tx, log zerolog.Logger, cutoff time.Time) error {
+	n, err := tx.NarInfo.Delete().
+		Where(
+			OpaqueNarInfoTombstone(),
+			entnarinfo.Or(
+				entnarinfo.LastAccessedAtIsNil(),
+				entnarinfo.LastAccessedAtLT(cutoff),
+			),
+		).
+		Exec(ctx)
+	if err != nil {
+		log.Error().Err(err).Msg("error deleting expired opaque narinfo tombstones")
+
+		return err
+	}
+
+	if n > 0 {
+		log.Info().Int("count", n).Msg("deleted expired opaque narinfo tombstones")
+	}
+
+	return nil
+}
+
 // parallelDeleteFromStores deletes narinfos and nars from stores in parallel.
 func (c *Cache) parallelDeleteFromStores(
 	ctx context.Context,
@@ -8029,6 +8170,10 @@ func (c *Cache) runLRU(ctx context.Context) func() {
 
 			err = c.withEntTransaction(ctx, "runLRU", func(tx *ent.Tx) error {
 				var txErr error
+
+				if txErr = expireOpaqueNarInfoTombstones(ctx, tx, log, c.opaqueNarInfoTombstoneCutoff()); txErr != nil {
+					return txErr
+				}
 
 				cleanupSize, txErr = c.calculateCleanupSize(ctx, tx, log)
 				if txErr != nil || cleanupSize == 0 {

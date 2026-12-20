@@ -693,14 +693,12 @@ func collectFsckSuspects(
 			Msg("phase 1: scan complete")
 	}
 
-	// a. Narinfos without nar_files
+	// a. Narinfos without nar_files.
 	startCheck("1a")
 
-	narinfosWithoutNarFiles, err := dbClient.Ent().NarInfo.Query().
-		Where(entnarinfo.Not(entnarinfo.HasNarInfoNarFiles())).
-		All(ctx)
+	narinfosWithoutNarFiles, err := narInfosWithoutNarFilesExceptTombstones(ctx, dbClient)
 	if err != nil {
-		return nil, fmt.Errorf("GetNarInfosWithoutNarFiles: %w", err)
+		return nil, err
 	}
 
 	results.narinfosWithoutNarFiles = narinfosWithoutNarFiles
@@ -1435,42 +1433,9 @@ func printFsckSummary(r *fsckResults) {
 // compression than the NAR is stored under, e.g. CDC residue). Returns true when a
 // link was (re)created, false when no backing nar_file exists for the URL.
 func relinkNarInfoToBackingNarFile(ctx context.Context, dbClient *database.Client, ni *ent.NarInfo) (bool, error) {
-	if ni.URL == nil || *ni.URL == "" {
-		return false, nil
-	}
-
-	u, err := nar.ParseURL(*ni.URL)
-	if err != nil {
-		// An unparseable URL cannot point us at a nar_file; leave it for deletion.
-		return false, nil //nolint:nilerr // unparseable URL == no backing to relink to
-	}
-
-	// Prefer the nar_file whose compression exactly matches the URL, so linking is
-	// deterministic when several nar_file rows share a hash with different
-	// compressions. Fall back to any compression for CDC residue (the URL may
-	// advertise a different compression than the NAR is actually stored under).
-	nf, err := dbClient.Ent().NarFile.Query().
-		Where(
-			entnarfile.HashEQ(u.Hash),
-			entnarfile.QueryEQ(u.Query.Encode()),
-			entnarfile.CompressionEQ(u.Compression.String()),
-		).
-		First(ctx)
-	if err != nil {
-		if !database.IsNotFoundError(err) {
-			return false, fmt.Errorf("lookup nar_file for narinfo url %q: %w", *ni.URL, err)
-		}
-
-		nf, err = dbClient.Ent().NarFile.Query().
-			Where(entnarfile.HashEQ(u.Hash), entnarfile.QueryEQ(u.Query.Encode())).
-			First(ctx)
-		if err != nil {
-			if database.IsNotFoundError(err) {
-				return false, nil
-			}
-
-			return false, fmt.Errorf("lookup nar_file for narinfo url %q: %w", *ni.URL, err)
-		}
+	nf, found, err := backingNarFile(ctx, dbClient, ni)
+	if err != nil || !found {
+		return false, err
 	}
 
 	if err := dbClient.Ent().NarInfoNarFile.Create().
@@ -1483,6 +1448,87 @@ func relinkNarInfoToBackingNarFile(ctx context.Context, dbClient *database.Clien
 	}
 
 	return true, nil
+}
+
+// narInfosWithoutNarFilesExceptTombstones returns the narinfos no nar_file
+// links, except the rows LRU keeps for evicted opaque-upstream entries
+// (cache.OpaqueNarInfoTombstone), which have no nar_file by design. A narinfo
+// with an upstream_url whose nar_file still exists is not such a tombstone but
+// a lost link, and is returned so repair relinks it.
+func narInfosWithoutNarFilesExceptTombstones(ctx context.Context, dbClient *database.Client) ([]*ent.NarInfo, error) {
+	unlinked, err := dbClient.Ent().NarInfo.Query().
+		Where(entnarinfo.Not(entnarinfo.HasNarInfoNarFiles())).
+		All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("GetNarInfosWithoutNarFiles: %w", err)
+	}
+
+	result := unlinked[:0]
+
+	for _, ni := range unlinked {
+		if ni.UpstreamURL != nil && *ni.UpstreamURL != "" {
+			_, found, err := backingNarFile(ctx, dbClient, ni)
+			if err != nil {
+				return nil, err
+			}
+
+			if !found {
+				continue // an opaque-upstream tombstone
+			}
+		}
+
+		result = append(result, ni)
+	}
+
+	return result, nil
+}
+
+// backingNarFile returns the nar_file the narinfo's URL references; found is
+// false when there is none (or the URL is missing or unparseable).
+func backingNarFile(
+	ctx context.Context,
+	dbClient *database.Client,
+	ni *ent.NarInfo,
+) (nf *ent.NarFile, found bool, err error) {
+	if ni.URL == nil || *ni.URL == "" {
+		return nil, false, nil
+	}
+
+	u, err := nar.ParseURL(*ni.URL)
+	if err != nil {
+		// An unparseable URL cannot point us at a nar_file; leave it for deletion.
+		return nil, false, nil //nolint:nilerr // unparseable URL == no backing to relink to
+	}
+
+	// Prefer the nar_file whose compression exactly matches the URL, so linking is
+	// deterministic when several nar_file rows share a hash with different
+	// compressions. Fall back to any compression for CDC residue (the URL may
+	// advertise a different compression than the NAR is actually stored under).
+	nf, err = dbClient.Ent().NarFile.Query().
+		Where(
+			entnarfile.HashEQ(u.Hash),
+			entnarfile.QueryEQ(u.Query.Encode()),
+			entnarfile.CompressionEQ(u.Compression.String()),
+		).
+		First(ctx)
+	if err != nil {
+		if !database.IsNotFoundError(err) {
+			return nil, false, fmt.Errorf("lookup nar_file for narinfo url %q: %w", *ni.URL, err)
+		}
+
+		nf, err = dbClient.Ent().NarFile.Query().
+			Where(entnarfile.HashEQ(u.Hash), entnarfile.QueryEQ(u.Query.Encode())).
+			First(ctx)
+		if err != nil {
+			if database.IsNotFoundError(err) {
+				return nil, false, nil
+			}
+
+			return nil, false, fmt.Errorf("lookup nar_file for narinfo url %q: %w", *ni.URL, err)
+		}
+	}
+
+	return nf, true, nil
 }
 
 // repairFsckIssues applies fixes for each category of issue, re-verifying each item before acting.

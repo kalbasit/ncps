@@ -9,6 +9,7 @@ import (
 	entnarinfo "github.com/kalbasit/ncps/ent/narinfo"
 
 	"github.com/kalbasit/ncps/ent"
+	"github.com/kalbasit/ncps/ent/predicate"
 )
 
 // narInfoByHash returns the single narinfo row with the given hash. q may
@@ -19,6 +20,21 @@ import (
 // Query().Where(HashEQ).Only(ctx) it replaces.
 func narInfoByHash(ctx context.Context, q *ent.NarInfoClient, hash string) (*ent.NarInfo, error) {
 	return q.Query().Where(entnarinfo.HashEQ(hash)).Only(ctx)
+}
+
+// OpaqueNarInfoTombstone matches the narinfo rows LRU keeps for evicted
+// opaque-upstream entries: a narinfo whose upstream NAR path is opaque (Attic,
+// Cachix) and that no nar_file links. The row is the only record of the
+// opaque path, so a client still holding the rewritten narinfo can have the
+// NAR re-fetched (issue #1565). It holds no bytes, is never an LRU candidate,
+// is relinked when its NAR is fetched again, and expires after
+// opaqueNarInfoTombstoneRetention. fsck must not treat it as corruption.
+func OpaqueNarInfoTombstone() predicate.NarInfo {
+	return entnarinfo.And(
+		entnarinfo.UpstreamURLNotNil(),
+		entnarinfo.UpstreamURLNEQ(""),
+		entnarinfo.Not(entnarinfo.HasNarInfoNarFiles()),
+	)
 }
 
 // chunksByHashes returns every chunk row whose hash is in hashes. q may be

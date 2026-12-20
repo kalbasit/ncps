@@ -46,7 +46,7 @@ func TestFindOrCreateNarFileForCDCTakesOverFreshOrphanUnderLock(t *testing.T) {
 	require.True(t, acquired)
 	t.Cleanup(func() { _ = c.downloadLocker.Unlock(ctx, migrationLockKey(hash)) })
 
-	id, stale, err := c.findOrCreateNarFileForCDC(ctx, &narURL, 4096)
+	id, stale, err := c.findOrCreateNarFileForCDC(ctx, &narURL, 4096, narURL.Compression)
 	require.NoError(t, err,
 		"takeover under the migration lock must not refuse a fresh orphan with ErrAlreadyExists")
 	assert.Equal(t, int64(nf.ID), id)
