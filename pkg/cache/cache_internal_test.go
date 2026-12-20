@@ -1576,6 +1576,8 @@ func runCacheTestSuite(t *testing.T, factory cacheFactory) {
 	t.Run("OpaqueNarServedAfterLRUEviction", testOpaqueNarServedAfterLRUEviction(factory))
 	t.Run("OpaqueNarInfoServedAfterLRUEviction", testOpaqueNarInfoServedAfterLRUEviction(factory))
 	t.Run("OpaqueNarInfoTombstoneExpiry", testOpaqueNarInfoTombstoneExpiry(factory))
+	t.Run("OpaqueNarServedAfterLRUEvictionEagerCDC", testOpaqueNarServedAfterLRUEvictionEagerCDC(factory))
+	t.Run("OpaqueNarInfoTombstoneRetentionMargin", testOpaqueNarInfoTombstoneRetentionMargin(factory))
 	t.Run("StoreInDatabaseDuplicateDetection", testStoreInDatabaseDuplicateDetection(factory))
 	t.Run("PutNarInfoConcurrentSameHash", testPutNarInfoConcurrentSameHash(factory))
 	t.Run("PutNarInfoWithSharedNar", testPutNarInfoWithSharedNar(factory))

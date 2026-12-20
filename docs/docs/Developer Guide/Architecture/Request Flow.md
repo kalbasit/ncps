@@ -76,8 +76,10 @@ Clients cache the rewritten narinfo (Nix keeps a positive narinfo for 30 days by
 default) and may request `nar/<NarHash>...` directly, without the narinfo. So when
 LRU evicts an opaque entry it reclaims the NAR and its `nar_files` row but keeps
 the small `narinfos` row (no linked `nar_files`) as the record of the opaque path;
-such a row is not an LRU candidate and is relinked when its NAR is fetched again.
-It expires 30 days after its last access, and `fsck` does not report it.
+such a row is not an LRU candidate and is relinked when its NAR is fetched again
+(whole-file or eager CDC). It expires 30 days (plus the last-access touch
+interval) after its last access, and `fsck` does not report it unless a matching
+`nar_files` row still exists, in which case repair relinks it.
 
 ## High Availability Flow
 

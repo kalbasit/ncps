@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/kalbasit/ncps/pkg/cache/upstream"
 	"github.com/kalbasit/ncps/pkg/nar"
+	"github.com/kalbasit/ncps/pkg/storage/chunk"
 	"github.com/kalbasit/ncps/testdata"
 	"github.com/kalbasit/ncps/testhelper"
 )
@@ -33,15 +35,17 @@ func newOpaqueLRUFixture(t *testing.T, c *Cache) *opaqueLRUFixture {
 	t.Helper()
 
 	const (
-		fileSize   = 50308
+		narSize    = 50308
 		opaqueURL  = "nar/0123456789abcdfghijklmnpqrsvwxyz.nar"
 		opaquePath = "/" + opaqueURL
 	)
 
+	// A real zstd body whose NarSize matches, so eager CDC can decompress and
+	// chunk it.
 	f := &opaqueLRUFixture{
 		narInfoHash: "0123456789abcdfghijklmnpqrsvwxyz",
 		narHash:     "188g68hrjilbsjifcj70k8729zqhm9sl1q336vg5wxwzw0qp0sk4",
-		narBody:     testhelper.MustRandString(fileSize),
+		narBody:     compressZstd(t, testhelper.MustRandString(narSize)),
 	}
 
 	// Attic-style narinfo: the NAR lives at nar/<storeHash>.nar, which ncps
@@ -52,9 +56,9 @@ Compression: zstd
 FileHash: sha256:1xqqdh1yn5sz3d6wcz3qz3azm5mbypwq6mv8g2dal1v042h0sprf
 FileSize: %d
 NarHash: sha256:%s
-NarSize: 226560
+NarSize: %d
 References: %s-opaque-1.0
-`, f.narInfoHash, opaqueURL, fileSize, f.narHash, f.narInfoHash)
+`, f.narInfoHash, opaqueURL, len(f.narBody), f.narHash, narSize, f.narInfoHash)
 
 	ts := testdata.NewTestServer(t, 40)
 	t.Cleanup(ts.Close)
@@ -114,6 +118,26 @@ func narInfoLinked(t *testing.T, c *Cache, hash string) bool {
 	return linked
 }
 
+// ageNarInfo moves the narinfo's last_accessed_at back by age.
+func ageNarInfo(t *testing.T, c *Cache, rebind func(string) string, hash string, age time.Duration) {
+	t.Helper()
+
+	_, err := c.dbClient.DB().ExecContext(newContext(),
+		rebind("UPDATE narinfos SET last_accessed_at = ? WHERE hash = ?"), time.Now().Add(-age), hash)
+	require.NoError(t, err)
+}
+
+// narInfoRecentlyAccessed reports whether the narinfo was accessed within the
+// last hour.
+func narInfoRecentlyAccessed(t *testing.T, c *Cache, hash string) bool {
+	t.Helper()
+
+	ni, err := c.dbClient.Ent().NarInfo.Query().Where(entnarinfo.HashEQ(hash)).Only(newContext())
+	require.NoError(t, err)
+
+	return ni.LastAccessedAt != nil && time.Since(*ni.LastAccessedAt) < time.Hour
+}
+
 // testOpaqueNarServedAfterLRUEviction reproduces issue #1565: a Nix client that
 // still holds ncps's rewritten narinfo (URL: nar/<NarHash>.nar.zst) in its
 // positive cache requests the NAR directly, without fetching the narinfo again,
@@ -123,7 +147,7 @@ func testOpaqueNarServedAfterLRUEviction(factory cacheFactory) func(*testing.T) 
 	return func(t *testing.T) {
 		t.Parallel()
 
-		c, _, _, _, _, cleanup := factory(t)
+		c, _, _, _, rebind, cleanup := factory(t)
 		t.Cleanup(cleanup)
 
 		f := newOpaqueLRUFixture(t, c)
@@ -157,6 +181,9 @@ func testOpaqueNarServedAfterLRUEviction(factory cacheFactory) func(*testing.T) 
 		// A second pass (nothing left to reclaim) must not drop the mapping either.
 		c.runLRU(ctx)()
 
+		// The client's narinfo was fetched days ago.
+		ageNarInfo(t, c, rebind, f.narInfoHash, 72*time.Hour)
+
 		hitsBefore := f.opaqueHits.Load()
 
 		// The client skips the narinfo and asks for the rewritten NAR URL directly.
@@ -169,6 +196,9 @@ func testOpaqueNarServedAfterLRUEviction(factory cacheFactory) func(*testing.T) 
 		require.Eventually(t, func() bool {
 			return c.HasNarInStore(ctx, narURL) && narInfoLinked(t, c, f.narInfoHash)
 		}, 10*time.Second, 20*time.Millisecond, "the re-fetched NAR must be linked back to its narinfo")
+
+		assert.True(t, narInfoRecentlyAccessed(t, c, f.narInfoHash),
+			"relinking must mark the narinfo accessed so the re-fetched NAR is not evicted first")
 
 		// The narinfo itself is still served (re-pulled from upstream).
 		ni2, err := c.GetNarInfo(ctx, f.narInfoHash)
@@ -321,5 +351,150 @@ func testOpaqueNarInfoTombstoneExpiry(factory cacheFactory) func(*testing.T) {
 		c.runLRU(ctx)()
 
 		assert.False(t, exists(freshHash), "an expired tombstone must be deleted even when no eviction is needed")
+	}
+}
+
+// testOpaqueNarServedAfterLRUEvictionEagerCDC is the eager-CDC variant of
+// testOpaqueNarServedAfterLRUEviction: the re-fetched NAR is stored as chunks
+// under a compression-none nar_file, which must still be linked back to the
+// tombstone (whose URL carries the upstream compression).
+func testOpaqueNarServedAfterLRUEvictionEagerCDC(factory cacheFactory) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Parallel()
+
+		c, _, _, dir, rebind, cleanup := factory(t)
+		t.Cleanup(cleanup)
+
+		cs, err := chunk.NewLocalStore(filepath.Join(dir, "chunks-store"))
+		require.NoError(t, err)
+
+		c.SetChunkStore(cs)
+		require.NoError(t, c.SetCDCConfiguration(true, 1024, 4096, 8192))
+		require.True(t, c.isEagerCDC())
+
+		f := newOpaqueLRUFixture(t, c)
+		ctx := newContext()
+
+		ni, err := c.GetNarInfo(ctx, f.narInfoHash)
+		require.NoError(t, err)
+
+		narURL, err := nar.ParseURL(ni.URL)
+		require.NoError(t, err)
+
+		chunked := func() bool {
+			ok, err := c.HasNarInChunks(ctx, narURL)
+			require.NoError(t, err)
+
+			return ok
+		}
+
+		// The narinfo pull prefetches and chunks the NAR. A compressed request is
+		// only served from chunks once chunking finished.
+		require.Eventually(t, func() bool {
+			return chunked() && narInfoLinked(t, c, f.narInfoHash)
+		}, 10*time.Second, 20*time.Millisecond, "the NAR must be chunked and linked before eviction")
+
+		f.requireNarServed(t, c, narURL, "the NAR must be served before eviction")
+
+		c.SetMaxSize(0)
+		c.runLRU(ctx)()
+
+		require.False(t, chunked(), "LRU must remove the chunked NAR")
+		require.False(t, narInfoLinked(t, c, f.narInfoHash), "LRU must unlink the evicted narinfo")
+
+		ageNarInfo(t, c, rebind, f.narInfoHash, 72*time.Hour)
+
+		hitsBefore := f.opaqueHits.Load()
+
+		f.requireNarServed(t, c, narURL, "an evicted opaque NAR must be re-fetched under eager CDC, not 404")
+
+		assert.Greater(t, f.opaqueHits.Load(), hitsBefore, "the NAR must be re-fetched from the opaque upstream path")
+
+		require.Eventually(t, func() bool {
+			return chunked() && narInfoLinked(t, c, f.narInfoHash)
+		}, 10*time.Second, 20*time.Millisecond, "the re-chunked NAR must be linked back to its narinfo")
+
+		assert.True(t, narInfoRecentlyAccessed(t, c, f.narInfoHash),
+			"relinking must mark the narinfo accessed so the re-chunked NAR is not evicted first")
+	}
+}
+
+// testOpaqueNarInfoTombstoneRetentionMargin checks that tombstone retention
+// covers reads whose touch was suppressed by recordAgeIgnoreTouch: such a read
+// served the narinfo up to that interval after last_accessed_at, so a client may
+// trust it that much longer than retention measured from last_accessed_at.
+func testOpaqueNarInfoTombstoneRetentionMargin(factory cacheFactory) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Parallel()
+
+		c, _, _, _, rebind, cleanup := factory(t)
+		t.Cleanup(cleanup)
+
+		ctx := newContext()
+		now := time.Now()
+
+		const touchInterval = 2 * time.Hour
+
+		c.SetRecordAgeIgnoreTouch(touchInterval)
+
+		// Past the retention window, but within the touch-suppression interval of it.
+		withinMargin := now.Add(-opaqueNarInfoTombstoneRetention - touchInterval/2)
+		// Past both.
+		beyondMargin := now.Add(-opaqueNarInfoTombstoneRetention - touchInterval - time.Hour)
+
+		const (
+			keptTombstone = "tombstone-within-margin"
+			goneTombstone = "tombstone-beyond-margin"
+			keptEvicted   = "opaque-evicted-within-margin"
+			goneEvicted   = "opaque-evicted-beyond-margin"
+		)
+
+		for _, hash := range []string{keptTombstone, goneTombstone, keptEvicted, goneEvicted} {
+			_, err := c.dbClient.Ent().NarInfo.Create().
+				SetHash(hash).
+				SetURL("nar/" + hash + "-ncps.nar.zst").
+				SetUpstreamURL("nar/" + hash + ".nar").
+				Save(ctx)
+			require.NoError(t, err)
+		}
+
+		// The *Evicted entries are live (linked) and get evicted by this LRU run.
+		for _, hash := range []string{keptEvicted, goneEvicted} {
+			ids, err := c.dbClient.Ent().NarInfo.Query().Where(entnarinfo.HashEQ(hash)).IDs(ctx)
+			require.NoError(t, err)
+
+			nf, err := c.dbClient.Ent().NarFile.Create().
+				SetHash(hash).SetCompression("zstd").SetFileSize(100).Save(ctx)
+			require.NoError(t, err)
+
+			_, err = c.dbClient.Ent().NarInfoNarFile.Create().SetNarinfoID(ids[0]).SetNarFileID(nf.ID).Save(ctx)
+			require.NoError(t, err)
+		}
+
+		for hash, at := range map[string]time.Time{
+			keptTombstone: withinMargin,
+			goneTombstone: beyondMargin,
+			keptEvicted:   withinMargin,
+			goneEvicted:   beyondMargin,
+		} {
+			_, err := c.dbClient.DB().ExecContext(ctx,
+				rebind("UPDATE narinfos SET last_accessed_at = ? WHERE hash = ?"), at, hash)
+			require.NoError(t, err)
+		}
+
+		c.SetMaxSize(0)
+		c.runLRU(ctx)()
+
+		exists := func(hash string) bool {
+			ok, err := c.dbClient.Ent().NarInfo.Query().Where(entnarinfo.HashEQ(hash)).Exist(ctx)
+			require.NoError(t, err)
+
+			return ok
+		}
+
+		assert.True(t, exists(keptTombstone), "a tombstone within the touch margin must be kept")
+		assert.False(t, exists(goneTombstone), "a tombstone beyond the touch margin must expire")
+		assert.True(t, exists(keptEvicted), "an entry evicted within the touch margin must be tombstoned")
+		assert.False(t, exists(goneEvicted), "an entry evicted beyond the touch margin must be deleted")
 	}
 }

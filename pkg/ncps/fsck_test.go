@@ -82,6 +82,8 @@ func runFsckSuite(t *testing.T, setup fsckSetupFn) {
 	t.Run("NarInfosWithoutNarFiles", testFsckNarInfosWithoutNarFiles(setup))
 	t.Run("OpaqueNarInfoTombstoneNotFlagged", testFsckOpaqueNarInfoTombstoneNotFlagged(setup))
 	t.Run("RepairsUnlinkedNarinfoWithBackingNarFile", testFsckRepairsUnlinkedNarinfoWithBackingNarFile(setup))
+	t.Run("RepairsUnlinkedOpaqueNarinfoWithBackingNarFile",
+		testFsckRepairsUnlinkedOpaqueNarinfoWithBackingNarFile(setup))
 	t.Run("DeletesUnlinkedNarinfoWithNoBackingNarFile", testFsckDeletesUnlinkedNarinfoWithNoBackingNarFile(setup))
 	t.Run("OrphanedNarFilesInDB", testFsckOrphanedNarFilesInDB(setup))
 	t.Run("NarFileMissingInStorage", testFsckNarFileMissingInStorage(setup))
@@ -313,6 +315,95 @@ func testFsckRepairsUnlinkedNarinfoWithBackingNarFile(setup fsckSetupFn) func(*t
 			Exist(ctx)
 		require.NoError(t, err)
 		assert.True(t, linkExists, "repair must recreate the missing narinfo_nar_files link")
+	}
+}
+
+// testFsckRepairsUnlinkedOpaqueNarinfoWithBackingNarFile is the opaque-upstream
+// variant of testFsckRepairsUnlinkedNarinfoWithBackingNarFile: a narinfo with an
+// upstream_url that lost its link while its nar_file still exists is NOT an LRU
+// tombstone, so --repair must relink it rather than skip it (and then delete the
+// nar_file as orphaned).
+func testFsckRepairsUnlinkedOpaqueNarinfoWithBackingNarFile(setup fsckSetupFn) func(*testing.T) {
+	return func(t *testing.T) {
+		t.Parallel()
+
+		ctx := zerolog.New(os.Stderr).WithContext(context.Background())
+
+		dbClient, _, dir, dbURL, cleanup := setup(t)
+		t.Cleanup(cleanup)
+
+		// Seed a narinfo whose URL points at an uncompressed NAR: nar/<HASH>.nar.
+		// Reuse Nar1's hash as the NAR hash but with Compression "none" so the URL has
+		// no extension and ParseURL yields Hash=<HASH>, Query="".
+		narHash := testdata.Nar1.NarHash
+		narInfoText := fmt.Sprintf(
+			"StorePath: /nix/store/%s-relink-test\nURL: nar/%s.nar\nCompression: none\n"+
+				"FileHash: sha256:%s\nFileSize: %d\nNarHash: sha256:%s\nNarSize: %d\n"+
+				"References: %s-relink-test\n",
+			testdata.Nar1.NarInfoHash, narHash, narHash, len(testdata.Nar1.NarText),
+			narHash, len(testdata.Nar1.NarText), testdata.Nar1.NarInfoHash,
+		)
+
+		ni := parseFsckNarInfoText(t, narInfoText)
+
+		narInfo, err := createNarInfoFromParsed(ctx, dbClient, testdata.Nar1.NarInfoHash, ni)
+		require.NoError(t, err)
+
+		narInfo, err = dbClient.Ent().NarInfo.UpdateOne(narInfo).
+			SetUpstreamURL("nar/" + testdata.Nar1.NarInfoHash + ".nar").
+			Save(ctx)
+		require.NoError(t, err)
+
+		// Create a matching nar_file (hash=<HASH>, compression=none, query="") but
+		// deliberately create NO narinfo_nar_files link — this is the unlinked state.
+		narURL := nar.URL{Hash: narHash, Compression: nar.CompressionTypeNone}
+
+		narFile, err := dbClient.Ent().NarFile.Create().
+			SetHash(narURL.Hash).
+			SetCompression(narURL.Compression.String()).
+			SetQuery(narURL.Query.Encode()).
+			SetFileSize(uint64(len(testdata.Nar1.NarText))).
+			Save(ctx)
+		require.NoError(t, err)
+
+		// Write the physical NAR file so the missing-in-storage phase does not
+		// independently flag/delete the nar_file (mirrors testFsckOrphanedNarFilesInDB).
+		tfp, err := narURL.ToFilePath()
+		require.NoError(t, err)
+
+		narPath := filepath.Join(dir, "store", "nar", tfp)
+		require.NoError(t, os.MkdirAll(filepath.Dir(narPath), 0o755))
+		require.NoError(t, os.WriteFile(narPath, []byte(testdata.Nar1.NarText), 0o600))
+
+		app, err := ncps.New()
+		require.NoError(t, err)
+
+		// Repair run (NO --dry-run).
+		require.NoError(t, app.Run(ctx, []string{
+			"ncps", "fsck",
+			"--cache-database-url", dbURL,
+			"--cache-storage-local", dir,
+			"--repair",
+		}))
+
+		// The narinfo must STILL EXIST (not deleted).
+		_, err = dbClient.Ent().NarInfo.Query().
+			Where(entnarinfo.HashEQ(testdata.Nar1.NarInfoHash)).
+			Only(ctx)
+		require.NoError(t, err, "unlinked narinfo with a backing nar_file must be relinked, not deleted")
+
+		// A narinfo_nar_files link must now exist between the narinfo and the nar_file.
+		linkExists, err := dbClient.Ent().NarInfoNarFile.Query().
+			Where(
+				entnarinfonarfile.NarinfoIDEQ(narInfo.ID),
+				entnarinfonarfile.NarFileIDEQ(narFile.ID),
+			).
+			Exist(ctx)
+		require.NoError(t, err)
+		assert.True(t, linkExists, "repair must recreate the missing narinfo_nar_files link")
+
+		_, err = dbClient.Ent().NarFile.Get(ctx, narFile.ID)
+		require.NoError(t, err, "the backing nar_file must not be deleted as orphaned")
 	}
 }
 
