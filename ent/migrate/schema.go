@@ -216,6 +216,11 @@ var (
 				Unique:  false,
 				Columns: []*schema.Column{NarinfosColumns[15]},
 			},
+			{
+				Name:    "narinfo_url",
+				Unique:  false,
+				Columns: []*schema.Column{NarinfosColumns[5]},
+			},
 		},
 	}
 	// NarinfoNarFilesColumns holds the columns for the "narinfo_nar_files" table.

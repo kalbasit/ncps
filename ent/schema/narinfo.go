@@ -100,5 +100,9 @@ func (NarInfo) Indexes() []ent.Index {
 	return []ent.Index{
 		index.Fields("hash").Unique(),
 		index.Fields("last_accessed_at"),
+		// url backs the reverse lookups from a requested NAR URL to its
+		// narinfo (pkg/cache lookupOriginalNarURL and friends). Without it
+		// every such lookup is a full table scan (GitHub issue #1546).
+		index.Fields("url"),
 	}
 }
