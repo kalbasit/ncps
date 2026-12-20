@@ -113,7 +113,11 @@ func (s *Server) createRouter() {
 	s.router = chi.NewRouter()
 
 	s.router.Use(middleware.Heartbeat("/healthz"))
-	s.router.Use(middleware.ClientIPFromXFF())
+	// chi v5.4.0 requires trusted prefixes for ClientIPFromXFF; trusting one
+	// hop keeps the previous behavior (rightmost X-Forwarded-For entry). The
+	// client IP is only used for request logging, which falls back to
+	// r.RemoteAddr when no X-Forwarded-For header is present.
+	s.router.Use(middleware.ClientIPFromXFFTrustedProxies(1))
 	s.router.Use(recoverer)
 
 	s.router.Use(s.skipTelemetryForInfraRoutes)

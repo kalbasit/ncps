@@ -278,7 +278,7 @@ func TestPrefetchContextCancellation(t *testing.T) {
 	}()
 
 	// Wait for the reader goroutine to finish
-	<-errChan
+	require.NoError(t, <-errChan)
 
 	// Give the prefetcher goroutine some time to exit
 	time.Sleep(200 * time.Millisecond)
