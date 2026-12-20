@@ -235,10 +235,10 @@ func testOpaqueNarInfoTombstoneExpiry(factory cacheFactory) func(*testing.T) {
 		stale := now.Add(-opaqueNarInfoTombstoneRetention - time.Hour)
 
 		const (
-			freshHash   = "00000000000000000000000000000001"
-			staleHash   = "00000000000000000000000000000002"
-			oldLiveHash = "00000000000000000000000000000003"
-			plainHash   = "00000000000000000000000000000004"
+			freshHash   = "tombstone-fresh"
+			staleHash   = "tombstone-stale"
+			oldLiveHash = "opaque-old-live"
+			plainHash   = "plain-old-live"
 		)
 
 		newTombstone := func(hash string) {
@@ -246,7 +246,7 @@ func testOpaqueNarInfoTombstoneExpiry(factory cacheFactory) func(*testing.T) {
 
 			_, err := c.dbClient.Ent().NarInfo.Create().
 				SetHash(hash).
-				SetURL("nar/" + hash + "aaaaaaaaaaaaaaaaaaaa.nar.zst").
+				SetURL("nar/" + hash + "-ncps.nar.zst").
 				SetUpstreamURL("nar/" + hash + ".nar").
 				Save(ctx)
 			require.NoError(t, err)
