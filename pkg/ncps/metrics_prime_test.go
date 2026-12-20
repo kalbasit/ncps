@@ -11,6 +11,7 @@ import (
 	"github.com/kalbasit/ncps/pkg/cache"
 	"github.com/kalbasit/ncps/pkg/lock"
 	"github.com/kalbasit/ncps/pkg/ncps"
+	"github.com/kalbasit/ncps/pkg/otel"
 	"github.com/kalbasit/ncps/pkg/prometheus"
 )
 
@@ -19,7 +20,7 @@ import (
 // narinfo has been served.
 //
 // This test is intentionally NOT parallel: it installs a global OTel meter
-// provider via SetupPrometheusMetrics. Running it during the sequential phase
+// provider via SetupOTelSDK. Running it during the sequential phase
 // (before t.Parallel() tests start) isolates it from other tests that record
 // into the same global instruments, which would otherwise make the zero-value
 // assertions flaky.
@@ -28,7 +29,12 @@ import (
 func TestPrimedCountersExposedAtZero(t *testing.T) {
 	ctx := context.Background()
 
-	gatherer, shutdown, err := prometheus.SetupPrometheusMetrics(resource.Default())
+	// Mirror serve's setup: the Prometheus reader rides on the single meter
+	// provider installed by SetupOTelSDK (OTel itself disabled).
+	gatherer, reader, err := prometheus.NewReader()
+	require.NoError(t, err)
+
+	shutdown, err := otel.SetupOTelSDK(ctx, false, "", resource.Default(), reader)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {

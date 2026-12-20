@@ -28,6 +28,7 @@ import (
 	s3config "github.com/kalbasit/ncps/pkg/s3"
 	localstorage "github.com/kalbasit/ncps/pkg/storage/local"
 	storageS3 "github.com/kalbasit/ncps/pkg/storage/s3"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	netpprof "net/http/pprof"
 
@@ -621,25 +622,19 @@ func serveAction(registerShutdown registerShutdownFn) cli.ActionFunc {
 			return err
 		}
 
-		otelShutdown, err := otel.SetupOTelSDK(
-			ctx,
-			cmd.Root().Bool("otel-enabled"),
-			cmd.Root().String("otel-grpc-url"),
-			otelResource,
-		)
-		if err != nil {
-			return err
-		}
-
-		registerShutdown("open telemetry", otelShutdown)
+		// The Prometheus exporter is a reader on the single meter provider that
+		// SetupOTelSDK installs (and shuts down), so every instrument — including
+		// those created at package init — reaches both exporters when both are
+		// enabled.
+		var metricReaders []sdkmetric.Reader
 
 		if cmd.Root().Bool("prometheus-enabled") {
-			gatherer, shutdown, err := prometheus.SetupPrometheusMetrics(otelResource)
+			gatherer, reader, err := prometheus.NewReader()
 			if err != nil {
 				return fmt.Errorf("error setting up Prometheus metrics: %w", err)
 			}
 
-			registerShutdown("prometheus", shutdown)
+			metricReaders = append(metricReaders, reader)
 
 			server.SetPrometheusGatherer(gatherer)
 
@@ -647,6 +642,19 @@ func serveAction(registerShutdown registerShutdownFn) cli.ActionFunc {
 				Info().
 				Msg("Prometheus metrics enabled at /metrics")
 		}
+
+		otelShutdown, err := otel.SetupOTelSDK(
+			ctx,
+			cmd.Root().Bool("otel-enabled"),
+			cmd.Root().String("otel-grpc-url"),
+			otelResource,
+			metricReaders...,
+		)
+		if err != nil {
+			return err
+		}
+
+		registerShutdown("open telemetry", otelShutdown)
 
 		// Prime all counter instruments to zero now that the global meter
 		// provider is installed, so documented counters (e.g.

@@ -24,11 +24,16 @@ import (
 
 // SetupOTelSDK bootstraps the OpenTelemetry pipeline.
 // If it does not return an error, make sure to call shutdown for proper cleanup.
+//
+// extraReaders are additional metric readers (e.g. the Prometheus exporter
+// from prometheus.NewReader) attached to the same meter provider as the OTel
+// exporter. They are honoured even when enabled is false.
 func SetupOTelSDK(
 	ctx context.Context,
 	enabled bool,
 	colURL string,
 	otelResource *resource.Resource,
+	extraReaders ...sdkmetric.Reader,
 ) (func(context.Context) error, error) {
 	var shutdownFuncs []func(context.Context) error
 
@@ -81,25 +86,32 @@ func SetupOTelSDK(
 	shutdownFuncs = append(shutdownFuncs, tracerProvider.Shutdown)
 	otel.SetTracerProvider(tracerProvider)
 
-	// Set up meter provider.
-	meterProvider, err := newMeterProvider(ctx, enabled, colURL, otelResource)
-	if err != nil {
-		zerolog.Ctx(ctx).
-			Error().
-			Err(err).
-			Msg("error creating a new meter provider")
+	// Set up the meter provider. This is the process's ONLY meter provider and
+	// the only place it is installed globally: instruments created in package
+	// init() functions come from the global delegate, which binds them to the
+	// first provider ever set and never rebinds them. Every metric exporter
+	// (OTLP/stdout here, Prometheus via extraReaders) must therefore be a
+	// reader on this one provider, or it silently misses those instruments.
+	//
+	// With no metric exporter enabled there is no provider to build; the global
+	// stays the default no-op delegate.
+	if enabled || len(extraReaders) > 0 {
+		meterProvider, err := newMeterProvider(ctx, enabled, colURL, otelResource, extraReaders)
+		if err != nil {
+			zerolog.Ctx(ctx).
+				Error().
+				Err(err).
+				Msg("error creating a new meter provider")
 
-		return shutdown, handleErr(err)
-	}
+			return shutdown, handleErr(err)
+		}
 
-	shutdownFuncs = append(shutdownFuncs, meterProvider.Shutdown)
-
-	// Only install the meter provider when OTel is enabled. Instruments created
-	// in package init() functions come from the global delegate, which binds
-	// them to the first provider ever set; a discard provider set here would
-	// capture them before the Prometheus provider is installed.
-	if enabled {
+		shutdownFuncs = append(shutdownFuncs, meterProvider.Shutdown)
 		otel.SetMeterProvider(meterProvider)
+	} else {
+		zerolog.Ctx(ctx).
+			Info().
+			Msg("no metric exporter enabled, not setting up a meter provider")
 	}
 
 	// Set up logger provider.
@@ -179,47 +191,48 @@ func newMeterProvider(
 	enabled bool,
 	colURL string,
 	res *resource.Resource,
+	extraReaders []sdkmetric.Reader,
 ) (*sdkmetric.MeterProvider, error) {
-	var (
-		metricExporter sdkmetric.Exporter
-		err            error
-	)
+	opts := make([]sdkmetric.Option, 0, len(extraReaders)+2)
+	opts = append(opts, sdkmetric.WithResource(res))
 
-	if enabled && colURL != "" {
-		zerolog.Ctx(ctx).
-			Info().
-			Msg("setting up meter provider with gRPC endpoint")
+	if enabled {
+		var (
+			metricExporter sdkmetric.Exporter
+			err            error
+		)
 
-		metricExporter, err = otlpmetricgrpc.New(ctx, otlpmetricgrpc.WithEndpointURL(colURL))
-	} else if enabled {
-		zerolog.Ctx(ctx).
-			Info().
-			Msg("setting up meter provider with pretty printing")
+		if colURL != "" {
+			zerolog.Ctx(ctx).
+				Info().
+				Msg("setting up meter provider with gRPC endpoint")
 
-		metricExporter, err = stdoutmetric.New()
-	} else {
-		zerolog.Ctx(ctx).
-			Info().
-			Msg("setting up meter provider to discard metrics")
+			metricExporter, err = otlpmetricgrpc.New(ctx, otlpmetricgrpc.WithEndpointURL(colURL))
+		} else {
+			zerolog.Ctx(ctx).
+				Info().
+				Msg("setting up meter provider with pretty printing")
 
-		metricExporter, err = stdoutmetric.New(stdoutmetric.WithWriter(io.Discard))
+			metricExporter, err = stdoutmetric.New()
+		}
+
+		if err != nil {
+			zerolog.Ctx(ctx).
+				Error().
+				Err(err).
+				Msg("error setting up the meter provider")
+
+			return nil, err
+		}
+
+		opts = append(opts, sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter)))
 	}
 
-	if err != nil {
-		zerolog.Ctx(ctx).
-			Error().
-			Err(err).
-			Msg("error setting up the meter provider")
-
-		return nil, err
+	for _, r := range extraReaders {
+		opts = append(opts, sdkmetric.WithReader(r))
 	}
 
-	meterProvider := sdkmetric.NewMeterProvider(
-		sdkmetric.WithResource(res),
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter)),
-	)
-
-	return meterProvider, nil
+	return sdkmetric.NewMeterProvider(opts...), nil
 }
 
 func newLoggerProvider(
