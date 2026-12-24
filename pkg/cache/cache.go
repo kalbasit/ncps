@@ -6812,10 +6812,33 @@ func storeNarInfoInDatabase(
 	hash string,
 	narInfo *narinfo.NarInfo,
 ) error {
+	narURL, err := nar.ParseUpstreamURL(narInfo.URL, narInfoStorageKey(narInfo), narInfo.Compression)
+	if err != nil {
+		return fmt.Errorf("error parsing the nar URL: %w", err)
+	}
+
+	upstreamURL := narURL.OpaqueUpstreamRef()
+	if narURL.IsOpaque() {
+		// Match pullNarInfo: only hash-named URLs carry their query into the local key.
+		if _, err := nar.ParseURL(narInfo.URL); err != nil {
+			narURL.Query = nil
+		}
+
+		localInfo := *narInfo
+		localInfo.URL = narURL.WithOpaquePath("").String()
+		narInfo = &localInfo
+	}
+
 	return withEntTransactionRetry(ctx, dbClient, "storeNarInfoInDatabase", func(tx *ent.Tx) error {
 		nir, err := upsertNarInfoFromParsed(ctx, tx, hash, narInfo)
 		if err != nil {
 			return err
+		}
+
+		if upstreamURL != "" {
+			if err := tx.NarInfo.UpdateOneID(nir.ID).SetUpstreamURL(upstreamURL).Exec(ctx); err != nil {
+				return fmt.Errorf("error setting upstream_url for hash %q: %w", hash, err)
+			}
 		}
 
 		if err := addNarInfoReferences(ctx, tx, nir.ID, narInfo.References); err != nil {
@@ -6824,11 +6847,6 @@ func storeNarInfoInDatabase(
 
 		if err := addNarInfoSignatures(ctx, tx, nir.ID, narInfo.Signatures); err != nil {
 			return err
-		}
-
-		narURL, err := nar.ParseURL(narInfo.URL)
-		if err != nil {
-			return fmt.Errorf("error parsing the nar URL: %w", err)
 		}
 
 		normalizedNarURL, err := narURL.Normalize()
