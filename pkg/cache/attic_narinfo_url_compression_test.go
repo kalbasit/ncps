@@ -11,10 +11,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nix-community/go-nix/pkg/narinfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kalbasit/ncps/pkg/cache"
 	"github.com/kalbasit/ncps/pkg/cache/upstream"
+	"github.com/kalbasit/ncps/pkg/lock/local"
 	"github.com/kalbasit/ncps/pkg/nar"
 	"github.com/kalbasit/ncps/pkg/zstd"
 	"github.com/kalbasit/ncps/testdata"
@@ -529,4 +532,41 @@ References: %s-query-1.0
 	require.NoError(t, err)
 
 	assert.Equal(t, payload, string(decodeAs(t, ni.Compression, body)))
+}
+
+func TestMigrateNarInfoAtticURL(t *testing.T) {
+	t.Parallel()
+
+	const (
+		storeHash   = "0123456789abcdfghijklmnpqrsvwxyz"
+		narHash     = "188g68hrjilbsjifcj70k8729zqhm9sl1q336vg5wxwzw0qp0sk4"
+		upstreamURL = "nar/" + storeHash + ".nar"
+	)
+
+	ni, err := narinfo.Parse(strings.NewReader(fmt.Sprintf(`StorePath: /nix/store/%s-attic-1.0
+URL: %s
+Compression: zstd
+NarHash: sha256:%s
+NarSize: 123
+`, storeHash, upstreamURL, narHash)))
+	require.NoError(t, err)
+
+	db, cleanup := testhelper.SetupSQLite(t)
+	t.Cleanup(cleanup)
+
+	ctx := t.Context()
+	require.NoError(t, cache.MigrateNarInfo(ctx, local.NewLocker(), db, nil, storeHash, ni))
+
+	row, err := db.Ent().NarInfo.Query().Only(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, row.URL)
+	require.NotNil(t, row.UpstreamURL)
+	assert.Equal(t, "nar/"+narHash+".nar.zst", *row.URL)
+	assert.Equal(t, upstreamURL, *row.UpstreamURL)
+	assert.Equal(t, upstreamURL, ni.URL)
+
+	file, err := db.Ent().NarFile.Query().Only(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, narHash, file.Hash)
+	assert.Equal(t, "zstd", file.Compression)
 }
