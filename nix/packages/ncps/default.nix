@@ -15,7 +15,7 @@
         in
         if tag != "" then tag else rev;
 
-      vendorHash = "sha256-Cuib9dUUX6fA4y6jOfE8JkRc/it74vyNP038Kf3r73g=";
+      vendorHash = "sha256-y7Oo/EGqoK2StH0gT4Y72iDbqmmUVcSJ8x7SSUuMyTM=";
 
       ncpsSrc = lib.fileset.toSource {
         fileset = lib.fileset.unions [
