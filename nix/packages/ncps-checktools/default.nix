@@ -38,7 +38,7 @@ _: {
         # narrower; the module dependency list is still everything in
         # go.mod (Go module-mode pulls all required modules), but the
         # source tree hashed here is smaller.
-        vendorHash = "sha256-QyunIeZWve9Ws0ToKFufaC88gQd1bhPhqbMuIWv1n3U=";
+        vendorHash = "sha256-fb1J5E4l4qGYJgKs3652SzDEK+W22tO2w+k47TMlJmM=";
 
         subPackages = [
           "cmd/ent-lint"
